@@ -96,6 +96,24 @@ python3 -m venv .venv
 
 「重启舵机」同样要求关闭扭矩；重启后等待回读，必要时重新搜索。
 
+### 整机参数体检（audit.py）
+
+15 颗舵机都已逐颗分配好唯一 ID、接到同一条总线后，用命令行一次核对全部 EEPROM，不必在网页里逐颗点开。**总线上只接 URT-2 与舵机，不要接机器人主板**，也不要同时打开网页工作台占用同一串口。
+
+```sh
+python3 tools/servo-debug/audit.py --port /dev/ttyUSB0
+python3 tools/servo-debug/audit.py --port /dev/ttyUSB0 --ids 0-253 --out audit.json
+```
+
+- **默认只读**：扫描 15 个关节 ID（10–14、20–24、30–34）和出厂 ID 1，`--ids` 可改范围。每颗应答的舵机读出内存表 0–86，保存为 JSON（含时间与串口，默认写到备份目录），终端每颗一行：型号、固件、各检查项通过显示 ✓，不符显示 ✗ 与实际值；并列出缺少的关节 ID、仍为出厂 ID 1 或不属于关节的 ID。
+- 期望值集中在 `audit.py` 的 `EXPECTED` 表：型号 7946、固件 3.46、波特率 0（1 Mbps）、应答级别 1、模式 4、卸载条件 13、最高 / 最低输入电压 100 / 40（10.0 V / 4.0 V）、位置环 P/D/I 32/40/0、扭矩关闭、状态位为 0。角度限制、位置偏移（绝对值超过 1024 标「偏大」，装机后会重新校零）、电压与温度只显示不判定。
+- 关节 ID 与名称同 [舵机编号与装配对照](../servo-guide/README.md)。两颗舵机同 ID 时扫描无法可靠发现，数量不对时逐颗单独连接核对。
+- **`--fix`** 只修改三项保护参数：19 卸载条件、14 最高输入电压、15 最低输入电压；只改值不符、读取完整、型号 7946 的关节 ID，从不修改 ID 1 或其他 ID；扭矩开启的舵机会跳过。先打印修改计划，必须在终端输入 `yes` 才写入（标准输入不是终端时拒绝，没有跳过确认的参数）。每颗写前把完整内存表备份为 `microduck-fd-v1` JSON，可在网页「载入 JSON 对照」，然后解锁 → 写入 → 重新上锁，最后逐项回读；舵机忽略写入时也可能回成功，**以回读为准**。
+- 退出码：0 全部通过；1 有检查项未通过或修改未生效；2 参数错误、串口或总线错误、拒绝非终端确认；`Ctrl+C` 为 130。
+- 备份目录：macOS 与网页工作台相同（`~/Library/Application Support/MicroDuck FD/`），Linux 为 `~/.local/share/MicroDuck FD/`（遵循 `XDG_DATA_HOME`）。`--port DEMO` 使用演示设备。
+
+体检脚本只经过模拟总线测试，**尚未进行实机验收**。
+
 ### 导出与备份
 
 - **CSV**：导出当前所选舵机的已采集反馈（最多 6000 条），由浏览器下载。切换舵机、重新搜索、断开或刷新会清空页面曲线数据，请先导出。
@@ -153,9 +171,10 @@ servo-debug/
 ├── 启动调试工具.command     # macOS 双击入口
 ├── fd_mac.py               # HTTP 服务与工作台操作
 ├── feetech.py              # 随工具打包的串口协议模块
+├── audit.py                # 命令行整机参数体检与保护参数修正
 ├── index.html / app.css / app.js
 ├── requirements.txt
-├── test_fd_mac.py / test_calibration.py
+├── test_fd_mac.py / test_calibration.py / test_audit.py
 ├── tests/browser-smoke.cjs
 ├── docs/                   # 演示截图
 ├── source-origin.json      # 导入前源文件哈希
