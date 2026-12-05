@@ -113,13 +113,65 @@ class AuditTests(unittest.TestCase):
     def test_status_bits_decoded_and_info_fields(self):
         r = self.bus.regs[11]
         r[65] = 0b101  # voltage + overheat
-        struct.pack_into('<H', r, 31, 0x800 | 1500)
+        struct.pack_into('<H', r, 31, 0x8000 | 1500)
         code, text = self.run_audit()
         self.assertEqual(code, 1)
         self.assertIn('✗5 电压、温度', text)
         self.assertIn('-1500 偏大', text)
         info = json.loads((self.dir / 'audit.json').read_text())['servos']['11']['info']
         self.assertEqual((info['offset'], info['offset_large'], info['volt']), (-1500, True, 7.4))
+
+    def test_offset_is_sign_magnitude_bit15(self):
+        for raw, expected in ((0x8001, -1), (0x07B2, 1970), (0x0800, 2048), (0x8000, 0), (0x0001, 1)):
+            with self.subTest(raw=hex(raw)):
+                self.assertEqual(audit.signed_offset(raw), expected)
+
+    def test_demo_calibrate_writes_sign_magnitude_offset(self):
+        r = self.bus.regs[10]
+        struct.pack_into('<H', r, 56, 2047)  # one count below centre
+        self.bus._send(10, feetech.CALIBRATE)
+        self.assertEqual(struct.unpack_from('<H', r, 31)[0], 0x8001)
+        self.assertEqual(audit.signed_offset(struct.unpack_from('<H', r, 31)[0]), -1)
+
+    def test_current_column_and_hint_on_status_bit3(self):
+        code, text = self.run_audit()
+        self.assertEqual(code, 0, text)
+        self.assertIn('电流≈mA', text)
+        self.assertNotIn('断开电池', text)
+        r = self.bus.regs[12]
+        r[69:71] = bytes([4, 0])
+        code, text = self.run_audit()
+        self.assertEqual(code, 0, text)
+        row = next(l for l in text.splitlines() if l.startswith('12 '))
+        self.assertTrue(row.endswith('26'), row)
+
+    def test_abnormal_current_flagged_with_torque_off(self):
+        r = self.bus.regs[12]
+        r[69:71] = bytes([244, 7])  # 2036 raw, as seen on the real bus
+        r[65] = 1 << 3
+        code, text = self.run_audit()
+        self.assertEqual(code, 1)
+        row = next(l for l in text.splitlines() if l.startswith('12 '))
+        self.assertIn('13234', row)
+        self.assertIn('电流读数异常（扭矩关闭）', row)
+        self.assertIn('✗8 电流', row)
+        self.assertIn('断开电池并拔下 URT-2 的 USB', text)
+        info = json.loads((self.dir / 'audit.json').read_text())['servos']['12']['info']
+        self.assertFalse(info['current_ok'])
+
+    def test_abnormal_current_alone_fails_and_hints(self):
+        struct.pack_into('<H', self.bus.regs[11], 69, 0x8000 | 100)  # -650 mA
+        code, text = self.run_audit()
+        self.assertEqual(code, 1)
+        self.assertIn('-650', text)
+        self.assertIn('电流读数异常（扭矩关闭）', text)
+        self.assertIn('等 10 秒', text)
+
+    def test_status_bit3_alone_hints_and_fails(self):
+        self.bus.regs[13][65] = 1 << 3
+        code, text = self.run_audit()
+        self.assertEqual(code, 1)
+        self.assertIn('先接电池再插 USB', text)
 
     def test_factory_id_reported_and_never_fixed(self):
         self.bus.regs[1] = healthy_regs(1)

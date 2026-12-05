@@ -47,10 +47,15 @@ EXPECTED = (
     ('status', '状态', 65, 1, 0, '舵机状态位，非 0 表示保护触发'),
 )
 LARGE_OFFSET = 1024           # |位置偏移| 超过此值只提示，装机后会重新校零
+CURRENT_MA_PER_LSB = 6.5      # 当前电流寄存器 69–70，约 6.5 mA/LSB（近似值）
+CURRENT_LIMIT_MA = 500        # 扭矩关闭时 |电流| 超过此值判为异常（正常静止约 26–33 mA）
 FIX_REGISTERS = (19, 14, 15)  # --fix 唯一允许修改的寄存器
 LOCK_ADDR = 55
 WRITE_ALLOWLIST = frozenset(FIX_REGISTERS) | {LOCK_ADDR}
 HD_END = 87                   # 与 fd_mac.snapshot 相同，HD 内存表只读到 86
+
+POWER_CYCLE_HINT = ('提示：断开电池并拔下 URT-2 的 USB（信号线会给舵机倒灌供电，只拔电池不会真正断电），'
+                    '等 10 秒，先接电池再插 USB，然后重新体检。')
 
 EXIT_OK, EXIT_FAIL, EXIT_USAGE, EXIT_INTERRUPT = 0, 1, 2, 130
 
@@ -84,10 +89,18 @@ def word(raw, addr, size):
 
 
 def signed_offset(v):
-    """位置偏移：BIT11 方向位；16 位补码（servo-debug 演示设备写法）也按负数解读。"""
-    if v & 0x8000:
-        return v - 0x10000
-    return -(v & 0x7FF) if v & 0x800 else v
+    """位置偏移（寄存器 31–32，小端）：HD-1910 为 BIT15 符号位的符号加幅值。
+
+    实测（固件 3.46，型号 7946，2026-12-05）：把偏移设为约 -1 的舵机读出字节 [1, 128]
+    = 0x8001；FD「Offset」按钮后另一颗读出 1970（0x07B2，即 4018 - 2048，为正）。
+    Feetech STS 文档写 BIT11，但本舵机用 BIT15，所以 ≥ 2048 的正偏移不能当负数。
+    """
+    return -(v & 0x7FFF) if v & 0x8000 else v
+
+
+def current_ma(raw):
+    """当前电流（寄存器 69–70）：BIT15 符号位，约 6.5 mA/LSB。"""
+    return feetech.sign15(word(raw, 69, 2)) * CURRENT_MA_PER_LSB
 
 
 def snapshot(bus, sid):
@@ -122,7 +135,10 @@ def evaluate(raw):
         checks.append(dict(key=key, title=title, addr=addr, value=value,
                            expected=expected, ok=value == expected, note=note))
     offset = signed_offset(word(raw, 31, 2))
+    ma = current_ma(raw)
     info = dict(
+        current_ma=ma, current_ok=raw[40] != 0 or abs(ma) <= CURRENT_LIMIT_MA,
+        status_current=bool(raw[65] >> 3 & 1),
         angle_min=word(raw, 9, 2), angle_max=word(raw, 11, 2),
         offset=offset, offset_large=abs(offset) > LARGE_OFFSET,
         volt=raw[62] / 10, temp=raw[63],
@@ -170,10 +186,11 @@ class Audit:
 
     def ok(self):
         return (not self.missing and not self.unexpected and
-                all('error' not in s and all(c['ok'] for c in s['checks']) for s in self.servos.values()))
+                all('error' not in s and all(c['ok'] for c in s['checks']) and s['info']['current_ok']
+                    for s in self.servos.values()))
 
     def report(self):
-        heads = ['ID', '关节', *[t for _, t, *_ in EXPECTED], '角度限制', '偏移', '电压', '温度']
+        heads = ['ID', '关节', *[t for _, t, *_ in EXPECTED], '角度限制', '偏移', '电压', '温度', '电流≈mA']
         rows = [heads]
         for sid, s in sorted(self.servos.items()):
             if 'error' in s:
@@ -191,7 +208,8 @@ class Audit:
             rows.append([str(sid), s['joint'] or ('（出厂 ID）' if sid == FACTORY_ID else '（非关节）'), *cells,
                          f"{i['angle_min']}–{i['angle_max']}",
                          f"{i['offset']}{' 偏大' if i['offset_large'] else ''}",
-                         f"{i['volt']:.1f}V", f"{i['temp']}°C"])
+                         f"{i['volt']:.1f}V", f"{i['temp']}°C",
+                         f"{i['current_ma']:.0f}" + ('' if i['current_ok'] else ' ✗电流读数异常（扭矩关闭）')])
         if len(rows) > 1:
             self.out(table(rows))
         else:
@@ -200,6 +218,9 @@ class Audit:
             f"{t}={'3.46' if k == 'firmware' else e}" for k, t, a, n, e, _ in EXPECTED))
         if any(s.get('info', {}).get('offset_large') for s in self.servos.values()):
             self.out(f'提示：位置偏移绝对值超过 {LARGE_OFFSET}，仅供参考；装机后会重新校零。')
+        if any(s.get('info', {}).get('status_current') or not s.get('info', {}).get('current_ok', True)
+               for s in self.servos.values()):
+            self.out(POWER_CYCLE_HINT)
         for sid in self.missing:
             self.out(f'缺少关节 ID {sid}（{JOINTS[sid][1]}，{JOINTS[sid][0]}）：未应答。')
         for sid in self.unexpected:

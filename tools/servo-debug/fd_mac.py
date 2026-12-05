@@ -73,7 +73,10 @@ class DemoBus(feetech.FeetechBus):
             r = self.regs[sid]
             old = struct.unpack_from('<H', r, 56)[0]
             offset = struct.unpack_from('<H', r, 31)[0]
-            struct.pack_into('<H', r, 31, (offset + old - 2048) & 0xFFFF)
+            # HD-1910 offset is sign-magnitude with bit 15 as the sign (firmware 3.46)
+            offset = -(offset & 0x7FFF) if offset & 0x8000 else offset
+            offset += old - 2048
+            struct.pack_into('<H', r, 31, (abs(offset) & 0x7FFF) | (0x8000 if offset < 0 else 0))
             struct.pack_into('<H', r, 56, 2048)
 
     def _read_status(self, sid):
