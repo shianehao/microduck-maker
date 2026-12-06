@@ -45,6 +45,17 @@ class FakeBus(DemoBus):
         return super().write(sid, addr, data, wait)
 
 
+@contextlib.contextmanager
+def mock_no_bus():
+    """--compare must never open a port: make both openers explode."""
+    original = audit.open_bus
+    audit.open_bus = lambda port: (_ for _ in ()).throw(AssertionError('opened a port'))
+    try:
+        yield
+    finally:
+        audit.open_bus = original
+
+
 class TTY(io.StringIO):
     def isatty(self):
         return True
@@ -301,6 +312,174 @@ class AuditTests(unittest.TestCase):
         self.assertTrue(self.bus.writes)
         self.assertLessEqual({w[1] for w in self.bus.writes}, audit.WRITE_ALLOWLIST)
         self.assertLessEqual({w[0] for w in self.bus.writes}, set(audit.JOINTS))
+
+    # ---- 一致性比对 ----
+    def odd(self, sid, addr, value):
+        self.bus.regs[sid][addr] = value
+
+    def consistency(self):
+        return json.loads((self.dir / 'audit.json').read_text())['consistency']
+
+    def test_consistency_all_agree(self):
+        code, text = self.run_audit()
+        self.assertEqual(code, 0, text)
+        self.assertIn('一致性比对', text)
+        self.assertIn('全部一致', text)
+        c = self.consistency()
+        self.assertEqual(c['differences'], [])
+        self.assertFalse(c['skipped'])
+        self.assertLess(text.index('一致性比对'), text.index('结论'))
+
+    def test_consistency_outlier_reported_with_name_and_exit_code_unchanged(self):
+        self.odd(12, 26, 5)                       # 正向不灵敏区
+        self.odd(20, 28, 200)                     # 保护电流（2 字节，整值比较）
+        self.odd(21, 34, 9)                       # 名称说法不一
+        code, text = self.run_audit()
+        self.assertEqual(code, 0, text)           # 差异只是警告
+        self.assertIn('地址 26 正向不灵敏区：多数 0（14/15 颗）；与多数不同：ID 12=5', text)
+        self.assertIn('地址 28 保护电流：多数 0（14/15 颗）；与多数不同：ID 20=200', text)
+        self.assertRegex(text, r'地址 34 保持扭矩（含义说法不一）')
+        self.assertIn('全部通过', text)
+        diffs = {d['addr']: d for d in self.consistency()['differences']}
+        self.assertEqual(sorted(diffs), [26, 28, 34])
+        self.assertEqual(diffs[26]['majority'], 0)
+        self.assertEqual(diffs[26]['outliers'], [dict(id=12, value=5)])
+        self.assertEqual(diffs[28]['size'], 2)
+        self.assertTrue(diffs[34]['disputed'])
+
+    def test_consistency_multibyte_compared_as_whole_value(self):
+        self.odd(20, 29, 1)                       # 28–29 保护电流的高字节
+        _, text = self.run_audit()
+        self.assertIn('地址 28 保护电流', text)
+        self.assertEqual(sorted(d['addr'] for d in self.consistency()['differences']), [28])
+        self.assertEqual(self.consistency()['differences'][0]['outliers'], [dict(id=20, value=256)])
+
+    def test_consistency_excluded_addresses_never_reported(self):
+        for sid, off in zip(audit.JOINTS, range(15)):
+            r = self.bus.regs[sid]
+            r[7] = off
+            struct.pack_into('<H', r, 31, off * 7)
+            struct.pack_into('<H', r, 9, off)
+            struct.pack_into('<H', r, 11, 4000 + off)
+        code, text = self.run_audit()
+        self.assertEqual(code, 0, text)
+        c = self.consistency()
+        self.assertEqual(c['differences'], [])
+        for addr in (5, 7, 9, 11, 31):
+            self.assertNotIn(addr, c['compared'])
+            self.assertIn(str(addr), c['excluded'])
+        self.assertNotIn(32, c['compared'])
+        self.assertNotIn(10, c['compared'])
+        self.assertTrue(all(addr < 40 for addr in c['compared']))
+
+    def test_consistency_skipped_below_three_servos(self):
+        self.bus = FakeBus(ids=(10, 11))
+        self.odd(11, 26, 5)
+        code, text = self.run_audit('--ids', '10,11')
+        self.assertIn('已跳过', text)
+        self.assertNotIn('地址 26', text)
+        c = self.consistency()
+        self.assertTrue(c['skipped'])
+        self.assertEqual(c['differences'], [])
+        self.bus = FakeBus(ids=(10, 11, 12))
+        self.odd(12, 26, 5)
+        _, text = self.run_audit('--ids', '10-12')
+        self.assertIn('地址 26', text)            # 3 颗即可比对
+
+    def test_consistency_tie_reports_no_majority(self):
+        self.bus = FakeBus(ids=(10, 11, 20, 21))
+        self.odd(10, 27, 3)
+        self.odd(11, 27, 3)
+        _, text = self.run_audit('--ids', '10,11,20,21')
+        self.assertIn('地址 27 负向不灵敏区：无多数；0 × 2（ID 20,21），3 × 2（ID 10,11）', text)
+        d = self.consistency()['differences'][0]
+        self.assertTrue(d['tie'])
+        self.assertIsNone(d['majority'])
+        self.assertEqual(d['outliers'], [])
+        self.assertEqual(len(d['values']), 2)
+
+    def test_consistency_failed_read_servo_not_counted(self):
+        original = self.bus.read
+
+        def read(sid, addr, n):
+            if sid == 14 and addr >= 40:
+                raise feetech.BusError('timeout')
+            return original(sid, addr, n)
+        self.bus.read = read
+        self.odd(14, 26, 5)
+        code, text = self.run_audit()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.consistency()['servos'], sorted(set(audit.JOINTS) - {14}))
+        self.assertNotIn('地址 26', text)
+
+    def test_compare_offline_reads_to_json_output(self):
+        self.odd(13, 36, 7)
+        self.run_audit()
+        path = self.dir / 'audit.json'
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock_no_bus():
+            code = audit.main(['--compare', str(path)])
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn('地址 36 过载扭矩（含义说法不一）：多数 0（14/15 颗）；与多数不同：ID 13=7', out.getvalue())
+        self.assertNotIn('结论：', out.getvalue())
+        self.assertNotIn('ID  关节', out.getvalue())   # 没有逐颗表格
+
+    def test_compare_offline_old_file_without_consistency_key(self):
+        """今天的 audit.py 写的文件没有 consistency 键，比对只依赖 raw。"""
+        self.odd(13, 36, 7)
+        self.run_audit()
+        path = self.dir / 'audit.json'
+        data = json.loads(path.read_text())
+        del data['consistency']
+        path.write_text(json.dumps(data))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(audit.main(['--compare', str(path)]), 0)
+        self.assertIn('ID 13=7', out.getvalue())
+
+    def test_compare_offline_without_raw_is_usage_error(self):
+        path = self.dir / 'bare.json'
+        path.write_text(json.dumps(dict(format='microduck-audit-v1', servos={'10': {'id': 10}, '11': {'error': 'x'}})))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(audit.main(['--compare', str(path)]), 2)
+        self.assertIn('原始内存表', out.getvalue())
+
+    def test_compare_offline_bad_inputs_are_usage_errors(self):
+        bad = self.dir / 'bad.json'
+        bad.write_text('not json')
+        for argv in (['--compare', str(self.dir / 'missing.json')], ['--compare', str(bad)],
+                     ['--compare', str(bad), '--port', '/dev/fake'], ['--compare', str(bad), '--fix'], []):
+            with self.subTest(argv=argv), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(audit.main(argv, bus_factory=lambda p: self.fail('opened a port')), 2)
+
+    def test_compare_offline_too_few_servos_skips(self):
+        self.bus = FakeBus(ids=(10, 11))
+        self.run_audit('--ids', '10,11')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(audit.main(['--compare', str(self.dir / 'audit.json')]), 0)
+        self.assertIn('已跳过', out.getvalue())
+
+    def test_consistency_never_writes_and_fix_allowlist_unchanged(self):
+        for sid in audit.JOINTS:
+            self.odd(sid, 26, sid % 4)
+            self.odd(sid, 28, sid % 3)
+        self.run_audit()
+        self.assertEqual(self.bus.writes, [])
+        self.run_audit('--fix', stdin=TTY('yes\n'))
+        self.assertEqual(self.bus.writes, [])
+        self.assertEqual(audit.WRITE_ALLOWLIST, {14, 15, 19, 55})
+        self.assertEqual(audit.FIX_REGISTERS, (19, 14, 15))
+        for addr in (26, 28, 34, 35, 36):
+            with self.assertRaises(PermissionError):
+                audit.guarded_write(self.bus, 10, addr, 0)
+
+    def test_consistency_differences_do_not_hide_real_failure(self):
+        self.odd(10, 21, 1)                       # P 不符：既是 EXPECTED 失败，也是一致性差异
+        code, text = self.run_audit()
+        self.assertEqual(code, 1)
+        self.assertIn('地址 21 位置环P', text)
 
     def test_joint_table_matches_servo_guide(self):
         model = json.loads(GUIDE_MODEL.read_text())
