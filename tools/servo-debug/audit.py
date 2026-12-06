@@ -5,6 +5,7 @@
 默认只读：ping → 读内存表 → 对照 EXPECTED → 打印表格并保存 JSON。
 --fix 只写 19/14/15（WRITE_ALLOWLIST），写前备份、终端输入 yes，写后回读为准。
 协议全部走 feetech.FeetechBus；HD 内存表与演示设备沿用 fd_mac。
+另有只读的「一致性比对」：配置区 EEPROM 在舵机之间互相比较，差异只警告；--compare 可离线读已有 JSON。
 """
 import argparse
 import json
@@ -53,6 +54,84 @@ FIX_REGISTERS = (19, 14, 15)  # --fix 唯一允许修改的寄存器
 LOCK_ADDR = 55
 WRITE_ALLOWLIST = frozenset(FIX_REGISTERS) | {LOCK_ADDR}
 HD_END = 87                   # 与 fd_mac.snapshot 相同，HD 内存表只读到 86
+
+# ---- 一致性比对：没有已知「正确值」的 EEPROM 寄存器，改为舵机之间互相比较（只读，只警告） ----
+CONSISTENCY_MIN_SERVOS = 3    # 少于 3 颗应答的舵机没有「多数」可言，跳过比对
+CONSISTENCY_END = 40          # 配置区 0–39；40 起为 SRAM / 反馈 / 出厂区
+# 比对单元 = HD_REGISTERS 里已知宽度的寄存器按整值比；表里没有的地址（如 29）逐字节比。
+# 不参与比对的地址及理由：
+CONSISTENCY_EXCLUDED = {
+    0: '只读：固件版本（已由 EXPECTED 检查）', 1: '只读：固件版本（已由 EXPECTED 检查）',
+    2: '只读：END 字节序', 3: '只读：型号（已由 EXPECTED 检查）', 4: '只读：型号（已由 EXPECTED 检查）',
+    5: '每颗舵机的 ID 本来就不同', 7: '次级 ID（表里标「预留/应答延时」），可以每颗不同',
+    9: '最小角度限制：各关节机械行程不同，本工具只显示不判定',
+    11: '最大角度限制：各关节机械行程不同，本工具只显示不判定',
+    31: '位置偏移（31–32）：每颗舵机装配后各自校零',
+}
+# 寄存器含义在来源之间说法不一（见 README）；名称沿用 feetech.REGISTERS，输出时加注
+CONSISTENCY_DISPUTED = frozenset({34, 35, 36})
+
+
+def consistency_units():
+    """配置区内参与比对的 [(起始地址, 字节数)]。"""
+    units, addr = [], 0
+    while addr < CONSISTENCY_END:
+        size = HD_REGISTERS[addr][1] if addr in HD_REGISTERS else 1
+        if addr not in CONSISTENCY_EXCLUDED:
+            units.append((addr, size))
+        addr += size
+    return units
+
+
+def compare_consistency(raws):
+    """raws: {舵机 ID: 内存表字节}。返回可直接写进 JSON 的比对结果（不含任何总线访问）。"""
+    ids = sorted(raws)
+    result = dict(servos=ids, min_servos=CONSISTENCY_MIN_SERVOS, skipped=len(ids) < CONSISTENCY_MIN_SERVOS,
+                  compared=[a for a, _ in consistency_units()],
+                  excluded={str(a): why for a, why in sorted(CONSISTENCY_EXCLUDED.items())},
+                  differences=[])
+    if result['skipped']:
+        return result
+    for addr, size in consistency_units():
+        by_value = {}
+        for sid in ids:
+            by_value.setdefault(word(raws[sid], addr, size), []).append(sid)
+        if len(by_value) == 1:
+            continue
+        ranked = sorted(by_value.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+        tie = len(ranked[0][1]) == len(ranked[1][1])
+        majority = None if tie else ranked[0][0]
+        result['differences'].append(dict(
+            addr=addr, size=size, name=HD_REGISTERS[addr][0] if addr in HD_REGISTERS else '',
+            disputed=addr in CONSISTENCY_DISPUTED, majority=majority, tie=tie,
+            majority_count=len(ranked[0][1]),
+            values=[dict(value=v, ids=who) for v, who in ranked],
+            outliers=[dict(id=sid, value=v) for v, who in ranked if v != majority for sid in who]
+            if not tie else []))
+    return result
+
+
+def format_consistency(result):
+    lines = ['一致性比对（各舵机互相比较配置区 EEPROM；差异只是警告，不影响结论和退出码）：']
+    n = len(result['servos'])
+    if result['skipped']:
+        lines.append(f'  已跳过：只有 {n} 颗舵机应答，至少需要 {result["min_servos"]} 颗才能取多数。')
+        return lines
+    if not result['differences']:
+        lines.append(f'  {n} 颗舵机的 {len(result["compared"])} 个比对项全部一致。')
+        return lines
+    for d in result['differences']:
+        name = f' {d["name"]}' if d['name'] else ''
+        note = '（含义说法不一）' if d['disputed'] else ''
+        head = f'  地址 {d["addr"]}{name}{note}：'
+        if d['tie']:
+            lines.append(head + '无多数；' + '，'.join(
+                f'{v["value"]} × {len(v["ids"])}（ID {",".join(map(str, v["ids"]))}）' for v in d['values']))
+        else:
+            lines.append(head + f'多数 {d["majority"]}（{d["majority_count"]}/{n} 颗）；与多数不同：' +
+                         '，'.join(f'ID {o["id"]}={o["value"]}' for o in d['outliers']))
+    return lines
+
 
 POWER_CYCLE_HINT = ('提示：断开电池并拔下 URT-2 的 USB（信号线会给舵机倒灌供电，只拔电池不会真正断电），'
                     '等 10 秒，先接电池再插 USB，然后重新体检。')
@@ -229,12 +308,44 @@ class Audit:
             else:
                 self.out(f'ID {sid} 应答：不是 MicroDuck 关节 ID。')
         self.out('注意：两颗舵机同 ID 时应答会冲突，扫描无法可靠发现；数量对不上请逐颗单独连接核对。')
+        for line in format_consistency(self.consistency()):
+            self.out(line)
         self.out('结论：全部通过。' if self.ok() else '结论：存在未通过项。')
+
+    def consistency(self):
+        """只用已读到完整内存表的舵机；读取失败的不参与。"""
+        return compare_consistency({sid: s['dump']['raw'] for sid, s in self.servos.items() if 'dump' in s})
 
     def to_json(self):
         return dict(format='microduck-audit-v1', time=time.time(), port=self.port,
                     scanned=self.scanned, ok=self.ok(), missing=self.missing, unexpected=self.unexpected,
-                    servos={str(sid): s for sid, s in sorted(self.servos.items())})
+                    servos={str(sid): s for sid, s in sorted(self.servos.items())},
+                    consistency=self.consistency())
+
+
+def compare_file(path, out):
+    """--compare：读已有体检 JSON，只打印一致性比对，不打开串口。返回退出码。"""
+    try:
+        data = json.loads(Path(path).read_text(encoding='utf-8'))
+        servos = data['servos']
+        if not isinstance(servos, dict):
+            raise TypeError
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        out(f'无法读取体检 JSON {path}：{exc.__class__.__name__}（需要 audit.py 保存的 microduck-audit-v1 文件）')
+        return EXIT_USAGE
+    raws = {}
+    for key, s in servos.items():
+        raw = s.get('dump', {}).get('raw') if isinstance(s, dict) else None
+        if isinstance(raw, list) and len(raw) >= CONSISTENCY_END and all(
+                isinstance(b, int) and 0 <= b <= 255 for b in raw):
+            raws[int(key)] = raw
+    if not raws:
+        out(f'{path} 里没有舵机的原始内存表字节（servos[*].dump.raw），无法比对；请重新体检生成。')
+        return EXIT_USAGE
+    out(f'读取 {path}：{len(raws)} 颗舵机有内存表数据。')
+    for line in format_consistency(compare_consistency(raws)):
+        out(line)
+    return EXIT_OK
 
 
 # ---- --fix ----
@@ -356,18 +467,25 @@ def main(argv=None, *, bus_factory=open_bus, stdin=None, data_dir=None):
         print(*args, end=end, flush=True)
 
     ap = argparse.ArgumentParser(description='MicroDuck HD-1910 整机参数体检（默认只读）')
-    ap.add_argument('--port', required=True, help='串口，如 /dev/ttyUSB0；DEMO 为演示设备')
+    ap.add_argument('--port', help='串口，如 /dev/ttyUSB0；DEMO 为演示设备（除 --compare 外必填）')
+    ap.add_argument('--compare', metavar='JSON', help='离线一致性比对：读已有体检 JSON，只打印比对，不打开串口')
     ap.add_argument('--ids', help='扫描范围，如 0-253 或 10,11,20-24；默认 15 个关节 ID 和出厂 ID 1')
     ap.add_argument('--out', help='体检 JSON 路径；默认保存到备份目录')
     ap.add_argument('--fix', action='store_true', help='修正 19/14/15 三项保护参数（需输入 yes）')
     try:
         a = ap.parse_args(argv)
         ids = parse_ids(a.ids) if a.ids else DEFAULT_IDS
+        if a.compare and (a.port or a.fix or a.out):
+            raise ValueError('--compare 是离线模式，不能与 --port / --fix / --out 同用')
+        if not a.compare and not a.port:
+            raise ValueError('需要 --port（或用 --compare 读取已有体检 JSON）')
     except ValueError as exc:
         out(f'参数错误：{exc}')
         return EXIT_USAGE
     except SystemExit as exc:
         return EXIT_OK if exc.code == 0 else EXIT_USAGE
+    if a.compare:
+        return compare_file(a.compare, out)
     data_dir = Path(data_dir) if data_dir else default_data_dir()
     bus = None
     try:
